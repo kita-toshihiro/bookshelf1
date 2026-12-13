@@ -1,0 +1,3 @@
+barcode,product_name,stock,reorder_point,order_qty,supplier_name,supplier_email
+4901234567890,サンプル商品A,10,5,20,株式会社サンプル商事,order-a@example.com
+4909876543210,サンプル商品B,3,5,15,有限会社テスト卸,order-b@example.com
