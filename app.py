@@ -1,292 +1,258 @@
-import sqlite3
-from datetime import date
+import smtplib
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from pathlib import Path
+import threading
+
+import av
+import cv2
 import pandas as pd
+from pyzbar.pyzbar import decode
 import streamlit as st
+from streamlit_webrtc import VideoProcessorBase, WebRtcMode, webrtc_streamer
 
-# データベースファイルのパス設定
-DB_PATH = Path(__file__).parent / "bookshelf.db"
+DATA_PATH = Path("inventory.csv")
 
-
-def get_connection():
-    """SQLite データベース接続を取得"""
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+st.set_page_config(page_title="バーコード在庫・発注管理", layout="wide")
+st.title("バーコード在庫確認・発注アプリ")
 
 
-def init_db():
-    """データベースおよびテーブルの初期化"""
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS books (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                author TEXT NOT NULL,
-                genre TEXT,
-                published_date TEXT,
-                rating INTEGER DEFAULT 3,
-                memo TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            """
+def load_inventory() -> pd.DataFrame:
+    if not DATA_PATH.exists():
+        df = pd.DataFrame(
+            columns=[
+                "barcode",
+                "product_name",
+                "stock",
+                "reorder_point",
+                "order_qty",
+                "supplier_name",
+                "supplier_email",
+            ]
         )
-        conn.commit()
-
-
-def insert_book(title: str, author: str, genre: str, published_date: str, rating: int, memo: str):
-    """新しい書籍を登録"""
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            INSERT INTO books (title, author, genre, published_date, rating, memo)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (title, author, genre, published_date, rating, memo),
-        )
-        conn.commit()
-
-
-def fetch_books(search_query: str = "", filter_genre: str = "すべて"):
-    """書籍データを取得（検索・絞り込み対応）"""
-    with get_connection() as conn:
-        query = "SELECT id, title, author, genre, published_date, rating, memo, created_at FROM books WHERE 1=1"
-        params = []
-
-        if search_query:
-            query += " AND (title LIKE ? OR author LIKE ?)"
-            params.extend([f"%{search_query}%", f"%{search_query}%"])
-
-        if filter_genre and filter_genre != "すべて":
-            query += " AND genre = ?"
-            params.append(filter_genre)
-
-        query += " ORDER BY id DESC"
-        df = pd.read_sql_query(query, conn, params=params)
+        df.to_csv(DATA_PATH, index=False)
         return df
+    df = pd.read_csv(DATA_PATH, dtype={"barcode": str})
+    df["barcode"] = df["barcode"].str.strip()
+    df["stock"] = pd.to_numeric(df["stock"], errors="coerce").fillna(0).astype(int)
+    df["reorder_point"] = (
+        pd.to_numeric(df["reorder_point"], errors="coerce").fillna(0).astype(int)
+    )
+    df["order_qty"] = (
+        pd.to_numeric(df["order_qty"], errors="coerce").fillna(1).astype(int)
+    )
+    return df
 
 
-def delete_book(book_id: int):
-    """書籍を削除"""
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM books WHERE id = ?", (book_id,))
-        conn.commit()
+def save_inventory(df: pd.DataFrame) -> None:
+    df.to_csv(DATA_PATH, index=False)
 
 
-def get_book_by_id(book_id: int):
-    """指定IDの書籍データを1件取得"""
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM books WHERE id = ?", (book_id,))
-        row = cursor.fetchone()
-        return dict(row) if row else None
+def send_order_email(
+    to_email: str,
+    supplier_name: str,
+    product_name: str,
+    barcode: str,
+    current_stock: int,
+    order_qty: int,
+) -> tuple[bool, str]:
+    try:
+        smtp_cfg = st.secrets["smtp"]
+        server = smtp_cfg["server"]
+        port = int(smtp_cfg["port"])
+        username = smtp_cfg["username"]
+        password = smtp_cfg["password"]
+        sender = smtp_cfg.get("sender", username)
 
-
-def update_book(book_id: int, title: str, author: str, genre: str, published_date: str, rating: int, memo: str):
-    """書籍情報を更新"""
-    with get_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            UPDATE books
-            SET title = ?, author = ?, genre = ?, published_date = ?, rating = ?, memo = ?
-            WHERE id = ?
-            """,
-            (title, author, genre, published_date, rating, memo, book_id),
+        subject = f"【発注依頼】{product_name}（JAN/コード: {barcode}）"
+        body = (
+            f"{supplier_name} 御中\n\n"
+            f"お世話になっております。在庫が規定数を下回ったため、以下の通り発注いたします。\n\n"
+            f"・商品名：{product_name}\n"
+            f"・バーコード：{barcode}\n"
+            f"・現在庫数：{current_stock}\n"
+            f"・発注数量：{order_qty}\n\n"
+            f"ご確認のほど、よろしくお願いいたします。"
         )
-        conn.commit()
+
+        msg = MIMEMultipart()
+        msg["From"] = sender
+        msg["To"] = to_email
+        msg["Subject"] = subject
+        msg.attach(MIMEText(body, "plain", "utf-8"))
+
+        with smtplib.SMTP(server, port, timeout=15) as smtp:
+            smtp.starttls()
+            smtp.login(username, password)
+            smtp.send_message(msg)
+
+        return True, f"{supplier_name}（{to_email}）へ発注メールを送信しました。"
+    except KeyError:
+        return False, "Secrets の [smtp] 設定が見つかりません。設定を確認してください。"
+    except Exception as e:
+        return False, f"メール送信に失敗しました: {e}"
 
 
-# アプリケーション初期設定
-st.set_page_config(
-    page_title="書籍管理システム",
-    page_icon="📚",
-    layout="wide",
-)
+class BarcodeProcessor(VideoProcessorBase):
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.latest_code: str | None = None
 
-# DB初期化
-init_db()
+    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+        img = frame.to_ndarray(format="bgr24")
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        decoded_list = decode(gray)
 
-st.title("📚 書籍管理システム")
-st.caption("SQLite3 を利用した書籍データの登録および一覧表示アプリ")
+        if decoded_list:
+            code_str = decoded_list[0].data.decode("utf-8", errors="ignore").strip()
+            if code_str:
+                with self.lock:
+                    self.latest_code = code_str
 
-# ジャンル候補
-GENRES = ["文学・小説", "ビジネス・経済", "IT・技術書", "自然科学・工学", "趣味・実用", "コミック・雑誌", "その他"]
+            # 検出枠を描画
+            for obj in decoded_list:
+                pts = obj.polygon
+                if len(pts) == 4:
+                    import numpy as np
 
-# タブ切り替え: 書籍一覧、新規登録、編集
-tab_list, tab_add, tab_edit = st.tabs(["📋 書籍データ一覧", "➕ 書籍の新規登録", "✏️ 書籍の編集"])
+                    hull = np.array([[p.x, p.y] for p in pts], dtype=np.int32)
+                    cv2.polylines(img, [hull], isClosed=True, color=(0, 200, 0), thickness=3)
 
-# ---------------- 書籍一覧タブ ----------------
-with tab_list:
-    st.subheader("登録済み書籍一覧")
+        return av.VideoFrame.from_ndarray(img, format="bgr24")
 
-    # 検索・フィルターUI
-    col_search, col_filter = st.columns([3, 2])
-    with col_search:
-        search_query = st.text_input("🔍 タイトル・著者で検索", placeholder="キーワードを入力...")
-    with col_filter:
-        filter_genre = st.selectbox("🏷️ ジャンルで絞り込み", options=["すべて"] + GENRES)
 
-    # データ取得
-    df_books = fetch_books(search_query=search_query, filter_genre=filter_genre)
+if "inventory_df" not in st.session_state:
+    st.session_state.inventory_df = load_inventory()
+if "selected_barcode" not in st.session_state:
+    st.session_state.selected_barcode = ""
 
-    st.write(f"該当件数: **{len(df_books)}** 件")
+df = st.session_state.inventory_df
 
-    if df_books.empty:
-        st.info("登録されている書籍データがありません。「書籍の新規登録」タブから書籍を追加してください。")
+col_left, col_right = st.columns([1.1, 1.3], gap="large")
+
+with col_left:
+    st.subheader("1. バーコード読み取り")
+
+    webrtc_ctx = webrtc_streamer(
+        key="barcode-scanner",
+        mode=WebRtcMode.SENDRECV,
+        video_processor_factory=BarcodeProcessor,
+        media_stream_constraints={"video": {"facingMode": "environment"}, "audio": False},
+        async_processing=True,
+    )
+
+    if webrtc_ctx.video_processor:
+        with webrtc_ctx.video_processor.lock:
+            detected = webrtc_ctx.video_processor.latest_code
+        if detected:
+            st.success(f"カメラ検出コード: `{detected}`")
+            if st.button("このコードを対象にセット"):
+                st.session_state.selected_barcode = detected
+                st.rerun()
+
+    st.markdown("---")
+    manual_code = st.text_input(
+        "バーコード手入力 / バーコードリーダー入力",
+        value=st.session_state.selected_barcode,
+        placeholder="例: 4901234567890",
+    )
+    if manual_code != st.session_state.selected_barcode:
+        st.session_state.selected_barcode = manual_code.strip()
+
+with col_right:
+    st.subheader("2. 在庫確認・出庫/入庫・発注")
+    target_code = st.session_state.selected_barcode.strip()
+
+    if not target_code:
+        st.info("左側からバーコードを読み取るか、コードを入力してください。")
     else:
-        # 表示用の列名マッピングと評価の星表示変換
-        display_df = df_books.copy()
-        display_df["評価"] = display_df["rating"].apply(lambda r: "★" * int(r) + "☆" * (5 - int(r)) if pd.notnull(r) else "")
+        matched_idx = df.index[df["barcode"] == target_code].tolist()
 
-        # 表示用カラムの整理
-        display_df = display_df.rename(
-            columns={
-                "id": "ID",
-                "title": "書籍タイトル",
-                "author": "著者",
-                "genre": "ジャンル",
-                "published_date": "出版日/購入日",
-                "memo": "メモ",
-                "created_at": "登録日時",
-            }
-        )
+        if not matched_idx:
+            st.warning(f"バーコード `{target_code}` は在庫マスタに未登録です。")
+            with st.form("register_new_product"):
+                st.markdown("**新規商品として登録**")
+                p_name = st.text_input("商品名")
+                p_stock = st.number_input("初期在庫数", min_value=0, value=10, step=1)
+                p_reorder = st.number_input("発注点（この数以下で発注対象）", min_value=0, value=5, step=1)
+                p_order_qty = st.number_input("標準発注数", min_value=1, value=20, step=1)
+                p_sup_name = st.text_input("発注先名")
+                p_sup_email = st.text_input("発注先メールアドレス")
+                submitted = st.form_submit_button("商品を登録")
 
-        columns_order = ["ID", "書籍タイトル", "著者", "ジャンル", "出版日/購入日", "評価", "メモ", "登録日時"]
-        st.dataframe(
-            display_df[columns_order],
-            use_container_width=True,
-            hide_index=True,
-        )
-
-        # 書籍の個別削除機能
-        with st.expander("🗑️ 書籍の削除"):
-            delete_id = st.number_input(
-                "削除したい書籍のIDを入力してください",
-                min_value=1,
-                step=1,
-            )
-            if st.button("指定IDの書籍を削除", type="secondary"):
-                if delete_id in df_books["id"].values:
-                    delete_book(delete_id)
-                    st.success(f"ID: {delete_id} の書籍を削除しました。")
-                    st.rerun()
-                else:
-                    st.error("指定されたIDの書籍は見つかりませんでした。")
-
-# ---------------- 書籍登録タブ ----------------
-with tab_add:
-    st.subheader("書籍情報の登録")
-    st.write("以下のフォームに書籍情報を入力して「登録」ボタンを押してください。")
-
-    with st.form("book_register_form", clear_on_submit=True):
-        col_title, col_author = st.columns(2)
-        with col_title:
-            title = st.text_input("書籍タイトル *", placeholder="例: ゼロから作るDeep Learning")
-        with col_author:
-            author = st.text_input("著者名 *", placeholder="例: 斎藤 康毅")
-
-        col_genre, col_date = st.columns(2)
-        with col_genre:
-            genre = st.selectbox("ジャンル", options=GENRES)
-        with col_date:
-            published_date = st.date_input("出版日 / 購入日", value=date.today())
-
-        rating = st.slider("評価", min_value=1, max_value=5, value=3, format="%d 星")
-        memo = st.text_area("メモ・感想", placeholder="読んだ感想や要点を入力できます（任意）")
-
-        submitted = st.form_submit_button("登録する", type="primary", use_container_width=True)
-
-        if submitted:
-            # 入力チェック
-            if not title.strip():
-                st.error("書籍タイトルを入力してください。")
-            elif not author.strip():
-                st.error("著者名を入力してください。")
-            else:
-                insert_book(
-                    title=title.strip(),
-                    author=author.strip(),
-                    genre=genre,
-                    published_date=str(published_date),
-                    rating=rating,
-                    memo=memo.strip(),
-                )
-                st.success(f"『{title.strip()}』を登録しました！「書籍データ一覧」タブで確認できます。")
-
-# ---------------- 書籍編集タブ ----------------
-with tab_edit:
-    st.subheader("書籍情報の編集")
-    all_books = fetch_books()
-
-    if all_books.empty:
-        st.info("編集可能な書籍がありません。まずは「書籍の新規登録」タブから書籍を追加してください。")
-    else:
-        book_options = {
-            int(row["id"]): f"ID {row['id']}: {row['title']}（著者: {row['author']}）"
-            for _, row in all_books.iterrows()
-        }
-
-        selected_id = st.selectbox(
-            "編集する書籍を選択してください",
-            options=list(book_options.keys()),
-            format_func=lambda x: book_options[x],
-        )
-
-        target_book = get_book_by_id(selected_id)
-
-        if target_book:
-            # 日付のパース
-            try:
-                parsed_date = date.fromisoformat(target_book["published_date"])
-            except Exception:
-                parsed_date = date.today()
-
-            genre_index = GENRES.index(target_book["genre"]) if target_book["genre"] in GENRES else 0
-
-            with st.form(f"edit_form_{selected_id}"):
-                col_t, col_a = st.columns(2)
-                with col_t:
-                    edit_title = st.text_input("書籍タイトル *", value=target_book["title"])
-                with col_a:
-                    edit_author = st.text_input("著者名 *", value=target_book["author"])
-
-                col_g, col_d = st.columns(2)
-                with col_g:
-                    edit_genre = st.selectbox("ジャンル", options=GENRES, index=genre_index)
-                with col_d:
-                    edit_date = st.date_input("出版日 / 購入日", value=parsed_date)
-
-                current_rating = int(target_book["rating"]) if target_book["rating"] is not None else 3
-                edit_rating = st.slider(
-                    "評価",
-                    min_value=1,
-                    max_value=5,
-                    value=max(1, min(5, current_rating)),
-                    format="%d 星",
-                )
-                edit_memo = st.text_area("メモ・感想", value=target_book["memo"] or "")
-
-                update_submitted = st.form_submit_button("更新を保存する", type="primary", use_container_width=True)
-
-                if update_submitted:
-                    if not edit_title.strip():
-                        st.error("書籍タイトルを入力してください。")
-                    elif not edit_author.strip():
-                        st.error("著者名を入力してください。")
+                if submitted:
+                    if not p_name or not p_sup_email:
+                        st.error("商品名と発注先メールアドレスは必須です。")
                     else:
-                        update_book(
-                            book_id=selected_id,
-                            title=edit_title.strip(),
-                            author=edit_author.strip(),
-                            genre=edit_genre,
-                            published_date=str(edit_date),
-                            rating=edit_rating,
-                            memo=edit_memo.strip(),
+                        new_row = {
+                            "barcode": target_code,
+                            "product_name": p_name.strip(),
+                            "stock": int(p_stock),
+                            "reorder_point": int(p_reorder),
+                            "order_qty": int(p_order_qty),
+                            "supplier_name": p_sup_name.strip(),
+                            "supplier_email": p_sup_email.strip(),
+                        }
+                        st.session_state.inventory_df = pd.concat(
+                            [df, pd.DataFrame([new_row])], ignore_index=True
                         )
-                        st.success(f"ID: {selected_id}『{edit_title.strip()}』の情報を更新しました！")
+                        save_inventory(st.session_state.inventory_df)
+                        st.success("商品を登録しました。")
                         st.rerun()
+        else:
+            idx = matched_idx[0]
+            row = df.loc[idx]
+
+            m1, m2, m3 = st.columns(3)
+            m1.metric("商品名", row["product_name"])
+            m2.metric("現在庫", f"{row['stock']} 個")
+            m3.metric("発注点", f"{row['reorder_point']} 個以下")
+
+            st.caption(f"発注先: {row['supplier_name']} <{row['supplier_email']}> / 標準発注数: {row['order_qty']} 個")
+
+            c_out, c_in = st.columns(2)
+            with c_out:
+                if st.button("在庫を1個減らす（出庫）", use_container_width=True):
+                    st.session_state.inventory_df.loc[idx, "stock"] = max(0, int(row["stock"]) - 1)
+                    save_inventory(st.session_state.inventory_df)
+                    st.rerun()
+            with c_in:
+                if st.button("在庫を1個増やす（入庫）", use_container_width=True):
+                    st.session_state.inventory_df.loc[idx, "stock"] = int(row["stock"]) + 1
+                    save_inventory(st.session_state.inventory_df)
+                    st.rerun()
+
+            updated_row = st.session_state.inventory_df.loc[idx]
+            current_stock = int(updated_row["stock"])
+            reorder_point = int(updated_row["reorder_point"])
+
+            st.markdown("---")
+            if current_stock <= reorder_point:
+                st.error(
+                    f"在庫が発注点（{reorder_point}個）以下です（現在: {current_stock}個）。発注が必要です。"
+                )
+                order_qty_input = st.number_input(
+                    "今回の発注数",
+                    min_value=1,
+                    value=int(updated_row["order_qty"]),
+                    step=1,
+                )
+                if st.button("発注先にメールを送信", type="primary"):
+                    ok, msg = send_order_email(
+                        to_email=str(updated_row["supplier_email"]),
+                        supplier_name=str(updated_row["supplier_name"]),
+                        product_name=str(updated_row["product_name"]),
+                        barcode=str(updated_row["barcode"]),
+                        current_stock=current_stock,
+                        order_qty=int(order_qty_input),
+                    )
+                    if ok:
+                        st.success(msg)
+                    else:
+                        st.error(msg)
+            else:
+                st.success(f"在庫は十分です（現在: {current_stock}個 / 発注点: {reorder_point}個以下）。")
+
+st.markdown("---")
+st.subheader("3. 在庫一覧")
+st.dataframe(st.session_state.inventory_df, use_container_width=True, hide_index=True)
