@@ -1,11 +1,11 @@
 from pathlib import Path
+from urllib.parse import quote
 
 import numpy as np
 import pandas as pd
 from PIL import Image
 from pyzbar.pyzbar import decode
 import streamlit as st
-import streamlit.components.v1 as components
 
 DATA_PATH = Path("inventory.csv")
 
@@ -63,12 +63,9 @@ def build_order_email(
     barcode: str,
     current_stock: int,
     order_qty: int,
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
     subject = f"【発注依頼】{product_name}（JAN/コード: {barcode}）"
     body = (
-        f"宛先: {supplier_name} <{supplier_email}>\n"
-        f"件名: {subject}\n"
-        f"{'-' * 40}\n"
         f"{supplier_name} 御中\n\n"
         f"お世話になっております。在庫が規定数を下回ったため、以下の通り発注いたします。\n\n"
         f"・商品名：{product_name}\n"
@@ -77,69 +74,19 @@ def build_order_email(
         f"・発注数量：{order_qty}\n\n"
         f"ご確認のほど、よろしくお願いいたします。"
     )
-    return subject, body
-
-
-def render_copy_button(text_to_copy: str, button_label: str = "メール文面をコピー") -> None:
-    escaped_text = (
-        text_to_copy.replace("\\", "\\\\")
-        .replace("`", "\\`")
-        .replace("$", "\\$")
-        .replace("\r\n", "\n")
-        .replace("\n", "\\n")
+    preview = (
+        f"宛先: {supplier_name} <{supplier_email}>\n"
+        f"件名: {subject}\n"
+        f"{'-' * 40}\n"
+        f"{body}"
     )
-    html_code = f"""
-    <div style="margin: 4px 0 12px 0;">
-      <button
-        id="copy-btn"
-        onclick="copyOrderText()"
-        style="
-          background-color: #0f62fe;
-          color: white;
-          border: none;
-          border-radius: 6px;
-          padding: 8px 16px;
-          font-size: 14px;
-          font-weight: 600;
-          cursor: pointer;
-        "
-      >
-        {button_label}
-      </button>
-      <span id="copy-status" style="margin-left: 10px; font-size: 13px; color: #198754;"></span>
-    </div>
-    <script>
-      function copyOrderText() {{
-        const text = `{escaped_text}`;
-        const statusEl = document.getElementById("copy-status");
-        if (navigator.clipboard && window.isSecureContext) {{
-          navigator.clipboard.writeText(text).then(() => {{
-            statusEl.textContent = "コピーしました";
-          }}).catch(() => {{
-            fallbackCopy(text, statusEl);
-          }});
-        }} else {{
-          fallbackCopy(text, statusEl);
-        }}
-      }}
-      function fallbackCopy(text, statusEl) {{
-        const textarea = document.createElement("textarea");
-        textarea.value = text;
-        textarea.style.position = "fixed";
-        textarea.style.opacity = "0";
-        document.body.appendChild(textarea);
-        textarea.select();
-        try {{
-          document.execCommand("copy");
-          statusEl.textContent = "コピーしました";
-        }} catch (err) {{
-          statusEl.textContent = "コピーできませんでした。テキスト欄から手動でコピーしてください。";
-        }}
-        document.body.removeChild(textarea);
-      }}
-    </script>
-    """
-    components.html(html_code, height=52)
+    return subject, body, preview
+
+
+def build_mailto_url(to_email: str, subject: str, body: str) -> str:
+    encoded_subject = quote(subject, safe="")
+    encoded_body = quote(body.replace("\n", "\r\n"), safe="")
+    return f"mailto:{to_email}?subject={encoded_subject}&body={encoded_body}"
 
 
 if "inventory_df" not in st.session_state:
@@ -268,16 +215,26 @@ with col_right:
                     value=int(updated_row["order_qty"]),
                     step=1,
                 )
-                _, order_body = build_order_email(
+                supplier_email = str(updated_row["supplier_email"]).strip()
+                subject, body, preview = build_order_email(
                     supplier_name=str(updated_row["supplier_name"]),
-                    supplier_email=str(updated_row["supplier_email"]),
+                    supplier_email=supplier_email,
                     product_name=str(updated_row["product_name"]),
                     barcode=str(updated_row["barcode"]),
                     current_stock=current_stock,
                     order_qty=int(order_qty_input),
                 )
-                render_copy_button(order_body)
-                st.code(order_body, language=None)
+                if supplier_email:
+                    mailto_url = build_mailto_url(supplier_email, subject, body)
+                    st.link_button(
+                        "メールソフトを起動",
+                        url=mailto_url,
+                        type="primary",
+                        use_container_width=True,
+                    )
+                else:
+                    st.warning("発注先メールアドレスが未登録のため、メールソフトを起動できません。")
+                st.code(preview, language=None)
             else:
                 st.success(
                     f"在庫は十分です（現在: {current_stock}個 / 発注点: {reorder_point}個以下）。"
