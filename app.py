@@ -2,14 +2,12 @@ import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
-import threading
 
-import av
-import cv2
+import numpy as np
 import pandas as pd
+from PIL import Image
 from pyzbar.pyzbar import decode
 import streamlit as st
-from streamlit_webrtc import VideoProcessorBase, WebRtcMode, webrtc_streamer
 
 DATA_PATH = Path("inventory.csv")
 
@@ -46,6 +44,18 @@ def load_inventory() -> pd.DataFrame:
 
 def save_inventory(df: pd.DataFrame) -> None:
     df.to_csv(DATA_PATH, index=False)
+
+
+def decode_barcode_from_image(uploaded_file) -> list[str]:
+    image = Image.open(uploaded_file).convert("RGB")
+    arr = np.array(image)
+    decoded_list = decode(arr)
+    codes: list[str] = []
+    for obj in decoded_list:
+        code_str = obj.data.decode("utf-8", errors="ignore").strip()
+        if code_str and code_str not in codes:
+            codes.append(code_str)
+    return codes
 
 
 def send_order_email(
@@ -93,38 +103,12 @@ def send_order_email(
         return False, f"メール送信に失敗しました: {e}"
 
 
-class BarcodeProcessor(VideoProcessorBase):
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.latest_code: str | None = None
-
-    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
-        img = frame.to_ndarray(format="bgr24")
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        decoded_list = decode(gray)
-
-        if decoded_list:
-            code_str = decoded_list[0].data.decode("utf-8", errors="ignore").strip()
-            if code_str:
-                with self.lock:
-                    self.latest_code = code_str
-
-            # 検出枠を描画
-            for obj in decoded_list:
-                pts = obj.polygon
-                if len(pts) == 4:
-                    import numpy as np
-
-                    hull = np.array([[p.x, p.y] for p in pts], dtype=np.int32)
-                    cv2.polylines(img, [hull], isClosed=True, color=(0, 200, 0), thickness=3)
-
-        return av.VideoFrame.from_ndarray(img, format="bgr24")
-
-
 if "inventory_df" not in st.session_state:
     st.session_state.inventory_df = load_inventory()
 if "selected_barcode" not in st.session_state:
     st.session_state.selected_barcode = ""
+if "last_photo_id" not in st.session_state:
+    st.session_state.last_photo_id = None
 
 df = st.session_state.inventory_df
 
@@ -133,22 +117,22 @@ col_left, col_right = st.columns([1.1, 1.3], gap="large")
 with col_left:
     st.subheader("1. バーコード読み取り")
 
-    webrtc_ctx = webrtc_streamer(
-        key="barcode-scanner",
-        mode=WebRtcMode.SENDRECV,
-        video_processor_factory=BarcodeProcessor,
-        media_stream_constraints={"video": {"facingMode": "environment"}, "audio": False},
-        async_processing=True,
-    )
+    camera_photo = st.camera_input("バーコードを撮影してください")
 
-    if webrtc_ctx.video_processor:
-        with webrtc_ctx.video_processor.lock:
-            detected = webrtc_ctx.video_processor.latest_code
-        if detected:
-            st.success(f"カメラ検出コード: `{detected}`")
-            if st.button("このコードを対象にセット"):
-                st.session_state.selected_barcode = detected
-                st.rerun()
+    if camera_photo is not None:
+        photo_id = f"{camera_photo.name}_{camera_photo.size}"
+        if photo_id != st.session_state.last_photo_id:
+            st.session_state.last_photo_id = photo_id
+            detected_codes = decode_barcode_from_image(camera_photo)
+            if detected_codes:
+                st.session_state.selected_barcode = detected_codes[0]
+                st.success(f"バーコードを検出しました: `{detected_codes[0]}`")
+                if len(detected_codes) > 1:
+                    st.info(f"複数のコードが検出されました: {', '.join(detected_codes)}")
+            else:
+                st.warning(
+                    "画像からバーコードを読み取れませんでした。ピントを合わせるか、下の欄から手入力してください。"
+                )
 
     st.markdown("---")
     manual_code = st.text_input(
@@ -164,7 +148,7 @@ with col_right:
     target_code = st.session_state.selected_barcode.strip()
 
     if not target_code:
-        st.info("左側からバーコードを読み取るか、コードを入力してください。")
+        st.info("左側からバーコードを撮影するか、コードを入力してください。")
     else:
         matched_idx = df.index[df["barcode"] == target_code].tolist()
 
@@ -174,7 +158,9 @@ with col_right:
                 st.markdown("**新規商品として登録**")
                 p_name = st.text_input("商品名")
                 p_stock = st.number_input("初期在庫数", min_value=0, value=10, step=1)
-                p_reorder = st.number_input("発注点（この数以下で発注対象）", min_value=0, value=5, step=1)
+                p_reorder = st.number_input(
+                    "発注点（この数以下で発注対象）", min_value=0, value=5, step=1
+                )
                 p_order_qty = st.number_input("標準発注数", min_value=1, value=20, step=1)
                 p_sup_name = st.text_input("発注先名")
                 p_sup_email = st.text_input("発注先メールアドレス")
@@ -208,17 +194,23 @@ with col_right:
             m2.metric("現在庫", f"{row['stock']} 個")
             m3.metric("発注点", f"{row['reorder_point']} 個以下")
 
-            st.caption(f"発注先: {row['supplier_name']} <{row['supplier_email']}> / 標準発注数: {row['order_qty']} 個")
+            st.caption(
+                f"発注先: {row['supplier_name']} <{row['supplier_email']}> / 標準発注数: {row['order_qty']} 個"
+            )
 
             c_out, c_in = st.columns(2)
             with c_out:
                 if st.button("在庫を1個減らす（出庫）", use_container_width=True):
-                    st.session_state.inventory_df.loc[idx, "stock"] = max(0, int(row["stock"]) - 1)
+                    st.session_state.inventory_df.loc[idx, "stock"] = max(
+                        0, int(row["stock"]) - 1
+                    )
                     save_inventory(st.session_state.inventory_df)
                     st.rerun()
             with c_in:
                 if st.button("在庫を1個増やす（入庫）", use_container_width=True):
-                    st.session_state.inventory_df.loc[idx, "stock"] = int(row["stock"]) + 1
+                    st.session_state.inventory_df.loc[idx, "stock"] = (
+                        int(row["stock"]) + 1
+                    )
                     save_inventory(st.session_state.inventory_df)
                     st.rerun()
 
@@ -251,7 +243,9 @@ with col_right:
                     else:
                         st.error(msg)
             else:
-                st.success(f"在庫は十分です（現在: {current_stock}個 / 発注点: {reorder_point}個以下）。")
+                st.success(
+                    f"在庫は十分です（現在: {current_stock}個 / 発注点: {reorder_point}個以下）。"
+                )
 
 st.markdown("---")
 st.subheader("3. 在庫一覧")
