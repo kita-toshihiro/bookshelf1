@@ -1,6 +1,3 @@
-import smtplib
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
 from pathlib import Path
 
 import numpy as np
@@ -8,6 +5,7 @@ import pandas as pd
 from PIL import Image
 from pyzbar.pyzbar import decode
 import streamlit as st
+import streamlit.components.v1 as components
 
 DATA_PATH = Path("inventory.csv")
 
@@ -58,49 +56,90 @@ def decode_barcode_from_image(uploaded_file) -> list[str]:
     return codes
 
 
-def send_order_email(
-    to_email: str,
+def build_order_email(
     supplier_name: str,
+    supplier_email: str,
     product_name: str,
     barcode: str,
     current_stock: int,
     order_qty: int,
-) -> tuple[bool, str]:
-    try:
-        smtp_cfg = st.secrets["smtp"]
-        server = smtp_cfg["server"]
-        port = int(smtp_cfg["port"])
-        username = smtp_cfg["username"]
-        password = smtp_cfg["password"]
-        sender = smtp_cfg.get("sender", username)
+) -> tuple[str, str]:
+    subject = f"【発注依頼】{product_name}（JAN/コード: {barcode}）"
+    body = (
+        f"宛先: {supplier_name} <{supplier_email}>\n"
+        f"件名: {subject}\n"
+        f"{'-' * 40}\n"
+        f"{supplier_name} 御中\n\n"
+        f"お世話になっております。在庫が規定数を下回ったため、以下の通り発注いたします。\n\n"
+        f"・商品名：{product_name}\n"
+        f"・バーコード：{barcode}\n"
+        f"・現在庫数：{current_stock}\n"
+        f"・発注数量：{order_qty}\n\n"
+        f"ご確認のほど、よろしくお願いいたします。"
+    )
+    return subject, body
 
-        subject = f"【発注依頼】{product_name}（JAN/コード: {barcode}）"
-        body = (
-            f"{supplier_name} 御中\n\n"
-            f"お世話になっております。在庫が規定数を下回ったため、以下の通り発注いたします。\n\n"
-            f"・商品名：{product_name}\n"
-            f"・バーコード：{barcode}\n"
-            f"・現在庫数：{current_stock}\n"
-            f"・発注数量：{order_qty}\n\n"
-            f"ご確認のほど、よろしくお願いいたします。"
-        )
 
-        msg = MIMEMultipart()
-        msg["From"] = sender
-        msg["To"] = to_email
-        msg["Subject"] = subject
-        msg.attach(MIMEText(body, "plain", "utf-8"))
-
-        with smtplib.SMTP(server, port, timeout=15) as smtp:
-            smtp.starttls()
-            smtp.login(username, password)
-            smtp.send_message(msg)
-
-        return True, f"{supplier_name}（{to_email}）へ発注メールを送信しました。"
-    except KeyError:
-        return False, "Secrets の [smtp] 設定が見つかりません。設定を確認してください。"
-    except Exception as e:
-        return False, f"メール送信に失敗しました: {e}"
+def render_copy_button(text_to_copy: str, button_label: str = "メール文面をコピー") -> None:
+    escaped_text = (
+        text_to_copy.replace("\\", "\\\\")
+        .replace("`", "\\`")
+        .replace("$", "\\$")
+        .replace("\r\n", "\n")
+        .replace("\n", "\\n")
+    )
+    html_code = f"""
+    <div style="margin: 4px 0 12px 0;">
+      <button
+        id="copy-btn"
+        onclick="copyOrderText()"
+        style="
+          background-color: #0f62fe;
+          color: white;
+          border: none;
+          border-radius: 6px;
+          padding: 8px 16px;
+          font-size: 14px;
+          font-weight: 600;
+          cursor: pointer;
+        "
+      >
+        {button_label}
+      </button>
+      <span id="copy-status" style="margin-left: 10px; font-size: 13px; color: #198754;"></span>
+    </div>
+    <script>
+      function copyOrderText() {{
+        const text = `{escaped_text}`;
+        const statusEl = document.getElementById("copy-status");
+        if (navigator.clipboard && window.isSecureContext) {{
+          navigator.clipboard.writeText(text).then(() => {{
+            statusEl.textContent = "コピーしました";
+          }}).catch(() => {{
+            fallbackCopy(text, statusEl);
+          }});
+        }} else {{
+          fallbackCopy(text, statusEl);
+        }}
+      }}
+      function fallbackCopy(text, statusEl) {{
+        const textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.select();
+        try {{
+          document.execCommand("copy");
+          statusEl.textContent = "コピーしました";
+        }} catch (err) {{
+          statusEl.textContent = "コピーできませんでした。テキスト欄から手動でコピーしてください。";
+        }}
+        document.body.removeChild(textarea);
+      }}
+    </script>
+    """
+    components.html(html_code, height=52)
 
 
 if "inventory_df" not in st.session_state:
@@ -144,7 +183,7 @@ with col_left:
         st.session_state.selected_barcode = manual_code.strip()
 
 with col_right:
-    st.subheader("2. 在庫確認・出庫/入庫・発注")
+    st.subheader("2. 在庫確認・出庫/入庫・発注文面")
     target_code = st.session_state.selected_barcode.strip()
 
     if not target_code:
@@ -221,7 +260,7 @@ with col_right:
             st.markdown("---")
             if current_stock <= reorder_point:
                 st.error(
-                    f"在庫が発注点（{reorder_point}個）以下です（現在: {current_stock}個）。発注が必要です。"
+                    f"在庫が発注点（{reorder_point}個）以下です（現在: {current_stock}個）。発注文面を確認してください。"
                 )
                 order_qty_input = st.number_input(
                     "今回の発注数",
@@ -229,19 +268,16 @@ with col_right:
                     value=int(updated_row["order_qty"]),
                     step=1,
                 )
-                if st.button("発注先にメールを送信", type="primary"):
-                    ok, msg = send_order_email(
-                        to_email=str(updated_row["supplier_email"]),
-                        supplier_name=str(updated_row["supplier_name"]),
-                        product_name=str(updated_row["product_name"]),
-                        barcode=str(updated_row["barcode"]),
-                        current_stock=current_stock,
-                        order_qty=int(order_qty_input),
-                    )
-                    if ok:
-                        st.success(msg)
-                    else:
-                        st.error(msg)
+                _, order_body = build_order_email(
+                    supplier_name=str(updated_row["supplier_name"]),
+                    supplier_email=str(updated_row["supplier_email"]),
+                    product_name=str(updated_row["product_name"]),
+                    barcode=str(updated_row["barcode"]),
+                    current_stock=current_stock,
+                    order_qty=int(order_qty_input),
+                )
+                render_copy_button(order_body)
+                st.code(order_body, language=None)
             else:
                 st.success(
                     f"在庫は十分です（現在: {current_stock}個 / 発注点: {reorder_point}個以下）。"
