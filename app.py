@@ -1,245 +1,123 @@
-from pathlib import Path
 from urllib.parse import quote
-
-import numpy as np
-import pandas as pd
+import io
+import streamlit as st
 from PIL import Image
 from pyzbar.pyzbar import decode
-import streamlit as st
 
-DATA_PATH = Path("inventory.csv")
+st.set_page_config(page_title="バーコード在庫確認・発注", page_icon="📦", layout="centered")
 
-st.set_page_config(page_title="バーコード在庫・発注管理", layout="wide")
-st.title("バーコード在庫確認・発注アプリ")
-
-
-def load_inventory() -> pd.DataFrame:
-    if not DATA_PATH.exists():
-        df = pd.DataFrame(
-            columns=[
-                "barcode",
-                "product_name",
-                "stock",
-                "reorder_point",
-                "order_qty",
-                "supplier_name",
-                "supplier_email",
-            ]
-        )
-        df.to_csv(DATA_PATH, index=False)
-        return df
-    df = pd.read_csv(DATA_PATH, dtype={"barcode": str})
-    df["barcode"] = df["barcode"].str.strip()
-    df["stock"] = pd.to_numeric(df["stock"], errors="coerce").fillna(0).astype(int)
-    df["reorder_point"] = (
-        pd.to_numeric(df["reorder_point"], errors="coerce").fillna(0).astype(int)
-    )
-    df["order_qty"] = (
-        pd.to_numeric(df["order_qty"], errors="coerce").fillna(1).astype(int)
-    )
-    return df
+# サンプル在庫マスタ（実運用では Google Sheets / Supabase / CSV / DB などに置き換え）
+INVENTORY_DB = {
+    "4901234567890": {
+        "name": "A4コピー用紙 500枚",
+        "stock": 3,
+        "threshold": 5,
+        "order_qty": 20,
+        "supplier_name": "株式会社サンプル文具",
+        "supplier_email": "order@example-bungu.jp",
+    },
+    "4909876543210": {
+        "name": "黒ボールペン 0.5mm（10本入）",
+        "stock": 12,
+        "threshold": 5,
+        "order_qty": 15,
+        "supplier_name": "株式会社サンプル文具",
+        "supplier_email": "order@example-bungu.jp",
+    },
+    "4512345000016": {
+        "name": "除菌ウェットティッシュ 詰替",
+        "stock": 2,
+        "threshold": 4,
+        "order_qty": 10,
+        "supplier_name": "九州日用品卸センター",
+        "supplier_email": "supply@example-kyushu.jp",
+    },
+}
 
 
-def save_inventory(df: pd.DataFrame) -> None:
-    df.to_csv(DATA_PATH, index=False)
-
-
-def decode_barcode_from_image(uploaded_file) -> list[str]:
-    image = Image.open(uploaded_file).convert("RGB")
-    arr = np.array(image)
-    decoded_list = decode(arr)
-    codes: list[str] = []
-    for obj in decoded_list:
-        code_str = obj.data.decode("utf-8", errors="ignore").strip()
-        if code_str and code_str not in codes:
-            codes.append(code_str)
+def read_barcodes(uploaded_file) -> list[str]:
+    image = Image.open(io.BytesIO(uploaded_file.getvalue()))
+    # 読み取り精度を上げるためグレースケール化
+    gray = image.convert("L")
+    results = decode(gray)
+    codes = []
+    for r in results:
+        val = r.data.decode("utf-8", errors="ignore").strip()
+        if val and val not in codes:
+            codes.append(val)
     return codes
 
 
-def build_order_email(
-    supplier_name: str,
-    supplier_email: str,
-    product_name: str,
-    barcode: str,
-    current_stock: int,
-    order_qty: int,
-) -> tuple[str, str, str]:
-    subject = f"【発注依頼】{product_name}（JAN/コード: {barcode}）"
-    body = (
-        f"{supplier_name} 御中\n\n"
-        f"お世話になっております。在庫が規定数を下回ったため、以下の通り発注いたします。\n\n"
-        f"・商品名：{product_name}\n"
-        f"・バーコード：{barcode}\n"
-        f"・現在庫数：{current_stock}\n"
-        f"・発注数量：{order_qty}\n\n"
-        f"ご確認のほど、よろしくお願いいたします。"
-    )
-    preview = (
-        f"宛先: {supplier_name} <{supplier_email}>\n"
-        f"件名: {subject}\n"
-        f"{'-' * 40}\n"
-        f"{body}"
-    )
-    return subject, body, preview
-
-
 def build_mailto_url(to_email: str, subject: str, body: str) -> str:
-    encoded_subject = quote(subject, safe="")
-    encoded_body = quote(body.replace("\n", "\r\n"), safe="")
-    return f"mailto:{to_email}?subject={encoded_subject}&body={encoded_body}"
+    # スペースが '+' にならないよう quote を使用
+    return f"mailto:{quote(to_email)}?subject={quote(subject)}&body={quote(body)}"
 
 
-if "inventory_df" not in st.session_state:
-    st.session_state.inventory_df = load_inventory()
-if "selected_barcode" not in st.session_state:
-    st.session_state.selected_barcode = ""
-if "last_photo_id" not in st.session_state:
-    st.session_state.last_photo_id = None
+st.title("📦 バーコード在庫確認・発注")
+st.caption("カメラで商品バーコードを撮影し、在庫が基準値以下なら発注メールを作成します。")
 
-df = st.session_state.inventory_df
+camera_img = st.camera_input("バーコードを撮影してください")
 
-col_left, col_right = st.columns([1.1, 1.3], gap="large")
+selected_code = None
 
-with col_left:
-    st.subheader("1. バーコード読み取り")
+if camera_img is not None:
+    detected_codes = read_barcodes(camera_img)
 
-    camera_photo = st.camera_input("バーコードを撮影してください")
-
-    if camera_photo is not None:
-        photo_id = f"{camera_photo.name}_{camera_photo.size}"
-        if photo_id != st.session_state.last_photo_id:
-            st.session_state.last_photo_id = photo_id
-            detected_codes = decode_barcode_from_image(camera_photo)
-            if detected_codes:
-                st.session_state.selected_barcode = detected_codes[0]
-                st.success(f"バーコードを検出しました: `{detected_codes[0]}`")
-                if len(detected_codes) > 1:
-                    st.info(f"複数のコードが検出されました: {', '.join(detected_codes)}")
-            else:
-                st.warning(
-                    "画像からバーコードを読み取れませんでした。ピントを合わせるか、下の欄から手入力してください。"
-                )
-
-    st.markdown("---")
-    manual_code = st.text_input(
-        "バーコード手入力 / バーコードリーダー入力",
-        value=st.session_state.selected_barcode,
-        placeholder="例: 4901234567890",
-    )
-    if manual_code != st.session_state.selected_barcode:
-        st.session_state.selected_barcode = manual_code.strip()
-
-with col_right:
-    st.subheader("2. 在庫確認・出庫/入庫・発注文面")
-    target_code = st.session_state.selected_barcode.strip()
-
-    if not target_code:
-        st.info("左側からバーコードを撮影するか、コードを入力してください。")
+    if not detected_codes:
+        st.warning("バーコードを検出できませんでした。ピントを合わせ、明るさを確保して再撮影してください。")
+    elif len(detected_codes) == 1:
+        selected_code = detected_codes[0]
+        st.success(f"読み取り成功: `{selected_code}`")
     else:
-        matched_idx = df.index[df["barcode"] == target_code].tolist()
+        st.info("複数のバーコードが検出されました。対象を選択してください。")
+        selected_code = st.selectbox("検出されたバーコード", detected_codes)
 
-        if not matched_idx:
-            st.warning(f"バーコード `{target_code}` は在庫マスタに未登録です。")
-            with st.form("register_new_product"):
-                st.markdown("**新規商品として登録**")
-                p_name = st.text_input("商品名")
-                p_stock = st.number_input("初期在庫数", min_value=0, value=10, step=1)
-                p_reorder = st.number_input(
-                    "発注点（この数以下で発注対象）", min_value=0, value=5, step=1
-                )
-                p_order_qty = st.number_input("標準発注数", min_value=1, value=20, step=1)
-                p_sup_name = st.text_input("発注先名")
-                p_sup_email = st.text_input("発注先メールアドレス")
-                submitted = st.form_submit_button("商品を登録")
+# カメラ読み取りが難しい場合の手動入力フォールバック
+with st.expander("バーコード番号を手動入力する"):
+    manual_code = st.text_input("バーコード番号", placeholder="例: 4901234567890")
+    if manual_code.strip():
+        selected_code = manual_code.strip()
 
-                if submitted:
-                    if not p_name or not p_sup_email:
-                        st.error("商品名と発注先メールアドレスは必須です。")
-                    else:
-                        new_row = {
-                            "barcode": target_code,
-                            "product_name": p_name.strip(),
-                            "stock": int(p_stock),
-                            "reorder_point": int(p_reorder),
-                            "order_qty": int(p_order_qty),
-                            "supplier_name": p_sup_name.strip(),
-                            "supplier_email": p_sup_email.strip(),
-                        }
-                        st.session_state.inventory_df = pd.concat(
-                            [df, pd.DataFrame([new_row])], ignore_index=True
-                        )
-                        save_inventory(st.session_state.inventory_df)
-                        st.success("商品を登録しました。")
-                        st.rerun()
-        else:
-            idx = matched_idx[0]
-            row = df.loc[idx]
+if selected_code:
+    item = INVENTORY_DB.get(selected_code)
 
-            m1, m2, m3 = st.columns(3)
-            m1.metric("商品名", row["product_name"])
-            m2.metric("現在庫", f"{row['stock']} 個")
-            m3.metric("発注点", f"{row['reorder_point']} 個以下")
+    if item is None:
+        st.error(f"バーコード `{selected_code}` は在庫マスタに登録されていません。")
+        st.write("登録済みサンプルコードで試す場合:")
+        st.code("\n".join(INVENTORY_DB.keys()), language="text")
+    else:
+        st.divider()
+        st.subheader(f"商品名: {item['name']}")
 
-            st.caption(
-                f"発注先: {row['supplier_name']} <{row['supplier_email']}> / 標準発注数: {row['order_qty']} 個"
+        col1, col2, col3 = st.columns(3)
+        col1.metric("現在庫", f"{item['stock']} 個")
+        col2.metric("発注基準値", f"{item['threshold']} 個以下")
+        col3.metric("発注予定数", f"{item['order_qty']} 個")
+
+        if item["stock"] <= item["threshold"]:
+            st.warning("⚠️ 在庫が基準値以下です。発注が必要です。")
+
+            default_subject = f"【発注依頼】{item['name']}（{item['order_qty']}個）"
+            default_body = (
+                f"{item['supplier_name']}\n"
+                f"ご担当者様\n\n"
+                f"いつもお世話になっております。\n"
+                f"以下の通り発注いたしますので、ご手配をお願いいたします。\n\n"
+                f"・バーコード: {selected_code}\n"
+                f"・商品名: {item['name']}\n"
+                f"・現在庫: {item['stock']} 個（基準値: {item['threshold']} 個以下）\n"
+                f"・発注数: {item['order_qty']} 個\n\n"
+                f"よろしくお願いいたします。"
             )
 
-            c_out, c_in = st.columns(2)
-            with c_out:
-                if st.button("在庫を1個減らす（出庫）", use_container_width=True):
-                    st.session_state.inventory_df.loc[idx, "stock"] = max(
-                        0, int(row["stock"]) - 1
-                    )
-                    save_inventory(st.session_state.inventory_df)
-                    st.rerun()
-            with c_in:
-                if st.button("在庫を1個増やす（入庫）", use_container_width=True):
-                    st.session_state.inventory_df.loc[idx, "stock"] = (
-                        int(row["stock"]) + 1
-                    )
-                    save_inventory(st.session_state.inventory_df)
-                    st.rerun()
+            to_email = st.text_input("発注先メールアドレス", value=item["supplier_email"])
+            subject = st.text_input("メール件名", value=default_subject)
+            body = st.text_area("メール本文", value=default_body, height=220)
 
-            updated_row = st.session_state.inventory_df.loc[idx]
-            current_stock = int(updated_row["stock"])
-            reorder_point = int(updated_row["reorder_point"])
+            mailto_link = build_mailto_url(to_email, subject, body)
 
-            st.markdown("---")
-            if current_stock <= reorder_point:
-                st.error(
-                    f"在庫が発注点（{reorder_point}個）以下です（現在: {current_stock}個）。発注文面を確認してください。"
-                )
-                order_qty_input = st.number_input(
-                    "今回の発注数",
-                    min_value=1,
-                    value=int(updated_row["order_qty"]),
-                    step=1,
-                )
-                supplier_email = str(updated_row["supplier_email"]).strip()
-                subject, body, preview = build_order_email(
-                    supplier_name=str(updated_row["supplier_name"]),
-                    supplier_email=supplier_email,
-                    product_name=str(updated_row["product_name"]),
-                    barcode=str(updated_row["barcode"]),
-                    current_stock=current_stock,
-                    order_qty=int(order_qty_input),
-                )
-                if supplier_email:
-                    mailto_url = build_mailto_url(supplier_email, subject, body)
-                    st.link_button(
-                        "メールソフトを起動",
-                        url=mailto_url,
-                        type="primary",
-                        use_container_width=True,
-                    )
-                else:
-                    st.warning("発注先メールアドレスが未登録のため、メールソフトを起動できません。")
-                st.code(preview, language=None)
-            else:
-                st.success(
-                    f"在庫は十分です（現在: {current_stock}個 / 発注点: {reorder_point}個以下）。"
-                )
-
-st.markdown("---")
-st.subheader("3. 在庫一覧")
-st.dataframe(st.session_state.inventory_df, use_container_width=True, hide_index=True)
+            # メールソフトを起動するボタン風リンク
+            st.link_button("✉️ メールソフトを起動する", mailto_link, type="primary", use_container_width=True)
+            st.caption("※ クリックすると端末に設定されたメールアプリ（Outlook / Mail / Gmailハンドラ等）が件名・本文入りで開きます。")
+        else:
+            st.success("✅ 在庫は基準値を超えています。発注は不要です。")
