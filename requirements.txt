@@ -1,4 +1,6 @@
-streamlit>=1.35.0
-opencv-python-headless>=4.9.0.80
+streamlit>=1.38.0
+pillow>=10.0.0
 pyzbar>=0.1.9
+sqlalchemy>=2.0.0
+psycopg2-binary>=2.9.9
 pandas>=2.0.0
