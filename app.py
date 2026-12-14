@@ -1,233 +1,335 @@
-import json
 import os
 import urllib.parse
-from typing import Any, Dict
+from io import BytesIO
 
-from PIL import Image
-from pyzbar.pyzbar import decode
+import pandas as pd
 import streamlit as st
+from PIL import Image, ImageOps
+from pyzbar.pyzbar import decode
+from sqlalchemy import Column, DateTime, Integer, String, create_engine, func, select
+from sqlalchemy.orm import declarative_base, sessionmaker
 
-DATA_FILE = "inventory_data.json"
+st.set_page_config(page_title="バーコード在庫・発注管理", layout="wide")
 
-
-def load_inventory() -> Dict[str, Dict[str, Any]]:
-    """在庫データをJSONから読み込む（未作成時はサンプルデータを返す）"""
-    if os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-
-    default_data = {
-        "4901234567890": {
-            "name": "サンプル商品A（コピー用紙 A4）",
-            "stock": 3,
-            "threshold": 5,
-            "order_qty": 20,
-            "supplier_name": "株式会社サンプル商事",
-            "supplier_email": "order@example.com",
-        },
-        "4909876543210": {
-            "name": "サンプル商品B（トナーカートリッジ）",
-            "stock": 10,
-            "threshold": 3,
-            "order_qty": 5,
-            "supplier_name": "オフィスサプライ株式会社",
-            "supplier_email": "supply@example.com",
-        },
-    }
-    save_inventory(default_data)
-    return default_data
+Base = declarative_base()
 
 
-def save_inventory(data: Dict[str, Dict[str, Any]]) -> None:
-    """在庫データをJSONに保存する"""
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+class Product(Base):
+    __tablename__ = "products"
+
+    barcode = Column(String(64), primary_key=True)
+    name = Column(String(200), nullable=False)
+    stock_qty = Column(Integer, nullable=False, default=0)
+    reorder_threshold = Column(Integer, nullable=False, default=5)
+    reorder_qty = Column(Integer, nullable=False, default=10)
+    supplier_email = Column(String(255), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 
-def decode_barcode(image_file) -> str | None:
-    """アップロード／撮影画像からバーコード文字列を抽出する"""
-    if image_file is None:
+@st.cache_resource
+def get_session_factory():
+    db_url = None
+    try:
+        db_url = st.secrets.get("DATABASE_URL")
+    except Exception:
+        db_url = None
+
+    if not db_url:
+        db_url = os.environ.get("DATABASE_URL", "sqlite:///inventory_local.db")
+
+    # SQLAlchemy 互換のスキーム調整（例: postgres:// -> postgresql://）
+    if db_url.startswith("postgres://"):
+        db_url = db_url.replace("postgres://", "postgresql://", 1)
+
+    connect_args = {"check_same_thread": False} if db_url.startswith("sqlite") else {}
+    engine = create_engine(db_url, pool_pre_ping=True, connect_args=connect_args)
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+
+SessionLocal = get_session_factory()
+
+
+def decode_barcode_from_upload(uploaded_file) -> str | None:
+    if uploaded_file is None:
         return None
-    img = Image.open(image_file)
-    results = decode(img)
-    if not results:
-        return None
-    return results[0].data.decode("utf-8", errors="ignore").strip()
+    image = Image.open(BytesIO(uploaded_file.getvalue()))
+    image = ImageOps.exif_transpose(image)
+
+    # そのまま、グレースケール、コントラスト強調の順で試行
+    candidates = [
+        image,
+        image.convert("L"),
+        ImageOps.autocontrast(image.convert("L")),
+    ]
+    for img in candidates:
+        results = decode(img)
+        if results:
+            raw = results[0].data
+            try:
+                return raw.decode("utf-8").strip()
+            except UnicodeDecodeError:
+                return raw.decode("latin-1").strip()
+    return None
 
 
-def build_mailto_url(
-    to_email: str,
-    supplier_name: str,
+def build_mailto_url(product: Product) -> str:
+    subject = f"【発注依頼】{product.name}（バーコード: {product.barcode}）"
+    body_lines = [
+        "いつも大変お世話になっております。",
+        "以下の商品について、在庫が基準以下となったため発注をお願いいたします。",
+        "",
+        f"・商品名: {product.name}",
+        f"・バーコード: {product.barcode}",
+        f"・現在庫数: {product.stock_qty}",
+        f"・発注基準数: {product.reorder_threshold}",
+        f"・発注希望数: {product.reorder_qty}",
+        "",
+        "ご確認のほど、よろしくお願いいたします。",
+    ]
+    body = "\r\n".join(body_lines)
+    query = urllib.parse.urlencode({"subject": subject, "body": body}, quote_via=urllib.parse.quote)
+    return f"mailto:{urllib.parse.quote(product.supplier_email)}?{query}"
+
+
+def get_product(barcode: str) -> Product | None:
+    with SessionLocal() as session:
+        return session.get(Product, barcode)
+
+
+def create_product(
     barcode: str,
-    product_name: str,
-    current_stock: int,
-    threshold: int,
-    order_qty: int,
-) -> str:
-    """発注メール起動用の mailto URL を生成する"""
-    subject = f"【在庫発注依頼】{product_name}（JAN/コード: {barcode}）"
-    body = (
-        f"{supplier_name} 御中\n\n"
-        f"いつもお世話になっております。\n"
-        f"下記商品の在庫が既定数以下となったため、発注をお願いいたします。\n\n"
-        f"・商品名：{product_name}\n"
-        f"・バーコード：{barcode}\n"
-        f"・現在庫数：{current_stock}（発注点：{threshold}）\n"
-        f"・発注数量：{order_qty}\n\n"
-        f"ご確認のほど、よろしくお願いいたします。"
-    )
-    query = urllib.parse.urlencode(
-        {"subject": subject, "body": body},
-        quote_via=urllib.parse.quote,
-    )
-    return f"mailto:{urllib.parse.quote(to_email)}?{query}"
+    name: str,
+    stock_qty: int,
+    reorder_threshold: int,
+    reorder_qty: int,
+    supplier_email: str,
+) -> tuple[bool, str]:
+    with SessionLocal() as session:
+        existing = session.get(Product, barcode)
+        if existing is not None:
+            return False, "このバーコードは既に登録されています。"
+        item = Product(
+            barcode=barcode,
+            name=name.strip(),
+            stock_qty=int(stock_qty),
+            reorder_threshold=int(reorder_threshold),
+            reorder_qty=int(reorder_qty),
+            supplier_email=supplier_email.strip(),
+        )
+        session.add(item)
+        session.commit()
+        return True, "商品を新規登録しました。"
 
 
-def main() -> None:
-    st.set_page_config(page_title="バーコード在庫管理・発注", page_icon="📦", layout="centered")
-    st.title("📦 バーコード在庫管理・発注アプリ")
-    st.caption("カメラでバーコードを読み取り、在庫確認・新規登録・発注メール作成を行います。")
+def adjust_stock(barcode: str, delta: int) -> tuple[bool, str]:
+    with SessionLocal() as session:
+        item = session.get(Product, barcode)
+        if item is None:
+            return False, "商品が見つかりません。"
+        new_qty = max(0, int(item.stock_qty) + int(delta))
+        item.stock_qty = new_qty
+        session.commit()
+        return True, f"在庫数を {new_qty} に更新しました。"
 
-    if "inventory" not in st.session_state:
-        st.session_state.inventory = load_inventory()
 
-    inventory: Dict[str, Dict[str, Any]] = st.session_state.inventory
+def update_product_settings(
+    barcode: str,
+    name: str,
+    stock_qty: int,
+    reorder_threshold: int,
+    reorder_qty: int,
+    supplier_email: str,
+) -> tuple[bool, str]:
+    with SessionLocal() as session:
+        item = session.get(Product, barcode)
+        if item is None:
+            return False, "商品が見つかりません。"
+        item.name = name.strip()
+        item.stock_qty = int(stock_qty)
+        item.reorder_threshold = int(reorder_threshold)
+        item.reorder_qty = int(reorder_qty)
+        item.supplier_email = supplier_email.strip()
+        session.commit()
+        return True, "商品情報を更新しました。"
 
-    # --- 1. バーコード読み取り ---
-    st.subheader("1. バーコード読み取り")
-    camera_photo = st.camera_input("商品のバーコードを撮影してください")
 
-    detected_code: str | None = None
-    if camera_photo is not None:
-        detected_code = decode_barcode(camera_photo)
+def list_products() -> list[Product]:
+    with SessionLocal() as session:
+        stmt = select(Product).order_by(Product.barcode.asc())
+        return list(session.scalars(stmt).all())
+
+
+st.title("📦 バーコード在庫確認・発注アプリ")
+st.caption("複数同時アクセスに対応するため、外部データベース（PostgreSQL / Supabase 等）の `DATABASE_URL` を `st.secrets` に設定して運用してください。")
+
+tab_scan, tab_list = st.tabs(["📷 カメラ読取・在庫確認", "📋 商品一覧・管理"])
+
+with tab_scan:
+    col_cam, col_result = st.columns([1, 1.2], gap="large")
+
+    with col_cam:
+        st.subheader("1. バーコードを読み取る")
+        photo = st.camera_input("バーコードを枠内に写して撮影してください", key="barcode_camera")
+
+        detected_code = decode_barcode_from_upload(photo) if photo else None
+        if photo and not detected_code:
+            st.warning("カメラ画像からバーコードを自動認識できませんでした。下の入力欄に番号を入力してください。")
+
+        if "active_barcode" not in st.session_state:
+            st.session_state.active_barcode = ""
+
         if detected_code:
-            st.success(f"バーコードを検出しました: `{detected_code}`")
+            st.session_state.active_barcode = detected_code
+            st.success(f"読み取り成功: `{detected_code}`")
+
+        manual_barcode = st.text_input(
+            "バーコード番号（自動読取されない場合や手入力時）",
+            value=st.session_state.active_barcode,
+            placeholder="例: 4901234567890",
+        ).strip()
+        if manual_barcode != st.session_state.active_barcode:
+            st.session_state.active_barcode = manual_barcode
+
+    with col_result:
+        st.subheader("2. 在庫状況・発注・新規登録")
+        target_code = st.session_state.active_barcode
+
+        if not target_code:
+            st.info("左側からバーコードを撮影するか、バーコード番号を入力してください。")
         else:
-            st.warning("バーコードを認識できませんでした。明るい場所で撮り直すか、下欄に手入力してください。")
+            product = get_product(target_code)
 
-    manual_code = st.text_input(
-        "バーコード番号（自動検出されない場合やテスト用に入力）",
-        value=detected_code or "",
-        placeholder="例: 4901234567890",
-    ).strip()
+            if product is not None:
+                # 登録済み商品の在庫確認
+                st.markdown(f"### {product.name}")
+                st.caption(f"バーコード: `{product.barcode}` ｜ 発注先: `{product.supplier_email}`")
 
-    barcode = manual_code or detected_code
+                m1, m2, m3 = st.columns(3)
+                m1.metric("現在庫数", f"{product.stock_qty}")
+                m2.metric("発注基準数（以下で発注）", f"{product.reorder_threshold}")
+                m3.metric("推奨発注数", f"{product.reorder_qty}")
 
-    st.divider()
+                # 在庫増減ボタン（都度DBから最新値を反映）
+                b1, b2, b3 = st.columns(3)
+                with b1:
+                    if st.button("➖ 1個減らす（出庫）", use_container_width=True):
+                        ok, msg = adjust_stock(product.barcode, -1)
+                        st.toast(msg)
+                        st.rerun()
+                with b2:
+                    if st.button("➕ 1個増やす（入庫）", use_container_width=True):
+                        ok, msg = adjust_stock(product.barcode, 1)
+                        st.toast(msg)
+                        st.rerun()
+                with b3:
+                    if st.button("🔄 最新在庫を再取得", use_container_width=True):
+                        st.rerun()
 
-    # --- 2. 在庫照会 / 新規登録 / 発注 ---
-    if not barcode:
-        st.info("バーコードを撮影または入力すると、在庫状況が表示されます。")
-    elif barcode in inventory:
-        item = inventory[barcode]
-        st.subheader("2. 在庫状況")
+                st.divider()
 
-        col1, col2, col3 = st.columns(3)
-        col1.metric("商品名", item["name"])
-        col2.metric("現在庫数", f"{item['stock']} 個")
-        col3.metric("発注点（既定数）", f"{item['threshold']} 個")
+                if product.stock_qty <= product.reorder_threshold:
+                    st.error(
+                        f"⚠️ 在庫が既定の個数（{product.reorder_threshold}個）以下になっています（現在: {product.stock_qty}個）。"
+                    )
+                    mailto_link = build_mailto_url(product)
+                    st.link_button(
+                        "✉️ メールソフトを起動する",
+                        url=mailto_link,
+                        type="primary",
+                        use_container_width=True,
+                    )
+                    st.caption("押下すると端末に設定されたメールソフトが宛先・件名・本文入りで起動します。")
+                else:
+                    st.success(
+                        f"✅ 在庫は十分です（現在: {product.stock_qty}個 / 発注基準: {product.reorder_threshold}個以下）。"
+                    )
 
-        st.write(f"**バーコード:** `{barcode}`")
-        st.write(f"**発注先:** {item['supplier_name']}（`{item['supplier_email']}`）")
-        st.write(f"**既定の発注数:** {item['order_qty']} 個")
+            else:
+                # 未登録商品の新規登録フォーム
+                st.warning(f"バーコード `{target_code}` は未登録です。新規登録を行ってください。")
+                with st.form("register_new_product_form", clear_on_submit=False):
+                    st.text_input("バーコード", value=target_code, disabled=True)
+                    new_name = st.text_input("商品名 *", placeholder="例: コピー用紙 A4 500枚")
+                    c1, c2, c3 = st.columns(3)
+                    with c1:
+                        new_stock = st.number_input("現在庫数 *", min_value=0, step=1, value=1)
+                    with c2:
+                        new_threshold = st.number_input("発注基準数（以下で発注） *", min_value=0, step=1, value=3)
+                    with c3:
+                        new_reorder_qty = st.number_input("発注数 *", min_value=1, step=1, value=10)
+                    new_supplier_email = st.text_input("発注先メールアドレス *", placeholder="order@supplier.example.com")
 
-        # 在庫数の手動調整（入庫・出庫テスト用）
-        with st.expander("在庫数を更新する（入庫・出庫）"):
-            new_stock = st.number_input(
-                "新しい在庫数",
-                min_value=0,
-                value=int(item["stock"]),
-                step=1,
-                key=f"stock_input_{barcode}",
-            )
-            if st.button("在庫数を保存", key=f"save_stock_{barcode}"):
-                item["stock"] = int(new_stock)
-                save_inventory(inventory)
-                st.success("在庫数を更新しました。")
-                st.rerun()
+                    submitted = st.form_submit_button("この内容で新規登録する", type="primary", use_container_width=True)
+                    if submitted:
+                        if not new_name.strip() or not new_supplier_email.strip():
+                            st.error("商品名と発注先メールアドレスは必須です。")
+                        else:
+                            ok, msg = create_product(
+                                barcode=target_code,
+                                name=new_name,
+                                stock_qty=new_stock,
+                                reorder_threshold=new_threshold,
+                                reorder_qty=new_reorder_qty,
+                                supplier_email=new_supplier_email,
+                            )
+                            if ok:
+                                st.success(msg)
+                                st.rerun()
+                            else:
+                                st.error(msg)
 
-        # 既定の個数（threshold）以下か判定
-        if int(item["stock"]) <= int(item["threshold"]):
-            st.error(
-                f"⚠️ 在庫が既定数（{item['threshold']}個）以下です（現在 {item['stock']}個）。発注をご検討ください。"
-            )
-            mailto_url = build_mailto_url(
-                to_email=item["supplier_email"],
-                supplier_name=item["supplier_name"],
-                barcode=barcode,
-                product_name=item["name"],
-                current_stock=int(item["stock"]),
-                threshold=int(item["threshold"]),
-                order_qty=int(item["order_qty"]),
-            )
-            st.markdown(
-                f"""
-                <a href="{mailto_url}" target="_blank" style="
-                    display: inline-block;
-                    padding: 0.6rem 1.2rem;
-                    background-color: #FF4B4B;
-                    color: white;
-                    text-decoration: none;
-                    border-radius: 0.5rem;
-                    font-weight: bold;
-                ">✉️ メールソフトを起動する（発注メール作成）</a>
-                """,
-                unsafe_allow_html=True,
-            )
-            st.caption("※ クリックすると端末に設定された既定のメールソフトが下書き状態で開きます。")
-        else:
-            st.success("✅ 在庫は既定数を上回っています。発注は不要です。")
-
+with tab_list:
+    st.subheader("登録済み商品一覧")
+    products = list_products()
+    if not products:
+        st.info("まだ商品が登録されていません。「カメラ読取・在庫確認」タブからバーコードを読み取って登録してください。")
     else:
-        # 未登録商品の新規登録フォーム
-        st.subheader("2. 未登録商品の新規登録")
-        st.warning(f"バーコード `{barcode}` は未登録です。商品情報を登録してください。")
+        rows = [
+            {
+                "バーコード": p.barcode,
+                "商品名": p.name,
+                "現在庫": p.stock_qty,
+                "発注基準": p.reorder_threshold,
+                "発注数": p.reorder_qty,
+                "発注先メール": p.supplier_email,
+                "要発注": "要発注" if p.stock_qty <= p.reorder_threshold else "OK",
+            }
+            for p in products
+        ]
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-        with st.form("register_product_form", clear_on_submit=False):
-            name = st.text_input("商品名 *", placeholder="例: コピー用紙 A4 500枚")
-            stock = st.number_input("現在庫数 *", min_value=0, value=0, step=1)
-            threshold = st.number_input("発注点（この個数以下で発注案内）*", min_value=0, value=5, step=1)
-            order_qty = st.number_input("1回あたりの発注数 *", min_value=1, value=10, step=1)
-            supplier_name = st.text_input("発注先名 *", placeholder="例: 株式会社〇〇商事")
-            supplier_email = st.text_input("発注先メールアドレス *", placeholder="例: order@example.com")
+        st.divider()
+        st.subheader("既存商品の編集")
+        options = {f"{p.name} ({p.barcode})": p for p in products}
+        selected_label = st.selectbox("編集する商品を選択", list(options.keys()))
+        target_p = options[selected_label]
 
-            submitted = st.form_submit_button("新規商品を登録する")
-            if submitted:
-                if not name.strip() or not supplier_email.strip():
+        with st.form("edit_product_form"):
+            edit_name = st.text_input("商品名", value=target_p.name)
+            ec1, ec2, ec3 = st.columns(3)
+            with ec1:
+                edit_stock = st.number_input("現在庫数", min_value=0, step=1, value=int(target_p.stock_qty))
+            with ec2:
+                edit_threshold = st.number_input("発注基準数", min_value=0, step=1, value=int(target_p.reorder_threshold))
+            with ec3:
+                edit_reorder_qty = st.number_input("発注数", min_value=1, step=1, value=int(target_p.reorder_qty))
+            edit_email = st.text_input("発注先メールアドレス", value=target_p.supplier_email)
+
+            if st.form_submit_button("変更を保存する", use_container_width=True):
+                if not edit_name.strip() or not edit_email.strip():
                     st.error("商品名と発注先メールアドレスは必須です。")
                 else:
-                    inventory[barcode] = {
-                        "name": name.strip(),
-                        "stock": int(stock),
-                        "threshold": int(threshold),
-                        "order_qty": int(order_qty),
-                        "supplier_name": supplier_name.strip() or "お取引先様",
-                        "supplier_email": supplier_email.strip(),
-                    }
-                    save_inventory(inventory)
-                    st.success(f"「{name.strip()}」を登録しました。")
-                    st.rerun()
-
-    st.divider()
-
-    # --- 3. 登録済み在庫一覧 ---
-    with st.expander("登録済み商品一覧を見る"):
-        if inventory:
-            rows = [
-                {
-                    "バーコード": code,
-                    "商品名": info["name"],
-                    "在庫数": info["stock"],
-                    "発注点": info["threshold"],
-                    "発注数": info["order_qty"],
-                    "発注先メール": info["supplier_email"],
-                }
-                for code, info in inventory.items()
-            ]
-            st.dataframe(rows, use_container_width=True)
-        else:
-            st.write("登録済み商品はありません。")
-
-
-if __name__ == "__main__":
-    main()
+                    ok, msg = update_product_settings(
+                        barcode=target_p.barcode,
+                        name=edit_name,
+                        stock_qty=edit_stock,
+                        reorder_threshold=edit_threshold,
+                        reorder_qty=edit_reorder_qty,
+                        supplier_email=edit_email,
+                    )
+                    if ok:
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
